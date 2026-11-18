@@ -134,7 +134,7 @@ fn get_platform_capabilities(settings: tauri::State<'_, SettingsStore>) -> serde
     #[cfg(target_os = "macos")]
     {
         let _ = settings;
-        serde_json::json!({ "os": "macos", "sessionType": "macos", "preferredRunner": "roblox", "detectedRunner": "roblox", "runnerPath": null, "supportsSingleLaunch": true, "supportsMultiLaunch": true, "supportsWatcher": true, "supportsWatcherMemory": false, "supportsWindowControls": false, "supportsBotting": true, "supportsUpdater": true, "supportsClientSettings": true, "reasons": [], "warnings": [] })
+        serde_json::json!({ "os": "macos", "sessionType": "macos", "preferredRunner": "roblox", "detectedRunner": "roblox", "runnerPath": null, "supportsSingleLaunch": true, "supportsMultiLaunch": true, "supportsWatcher": true, "supportsWatcherMemory": false, "supportsWindowControls": false, "supportsBotting": false, "supportsUpdater": true, "supportsClientSettings": true, "reasons": [], "warnings": [] })
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -386,6 +386,7 @@ pub fn run() {
             stop_generator,
             get_generator_status,
             generator_test_key,
+            generator_test_keys,
             cmd_kill_roblox,
             focus_roblox_window,
             arrange_roblox_windows,
