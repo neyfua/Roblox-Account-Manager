@@ -22,7 +22,7 @@ import type {
 } from "./types";
 import { parseGroupName } from "./types";
 import { applyThemeCssVariables, normalizeTheme, DEFAULT_THEME } from "./theme";
-import i18n, { normalizeLanguage } from "./i18n";
+import i18n, { setLanguage } from "./i18n";
 import { tr } from "./i18n/text";
 import {
   type UpdaterReleaseChannel,
@@ -33,6 +33,7 @@ import {
 } from "./updaterChannels";
 import { addRecentJob, recordRecentGame } from "./components/server-list/types";
 import afkCycleSound from "./assets/afk-cycle.wav";
+import { showToast } from "./components/ui/Toasts";
 
 async function playAfkCycleSound() {
   try {
@@ -313,7 +314,6 @@ export interface StoreValue {
   reorderMode: boolean;
   setReorderMode: (v: boolean) => void;
 
-  toasts: string[];
   addToast: (msg: string) => void;
   actionStatus: ActionStatusState | null;
   modal: { title: string; content: string } | null;
@@ -324,8 +324,9 @@ export interface StoreValue {
   setError: (e: string | null) => void;
   needsPassword: boolean;
   unlocking: boolean;
-  unlock: (password: string) => Promise<void>;
+  unlock: (password: string) => Promise<boolean>;
   retryAutoUnlock: () => Promise<boolean>;
+  restoreVaultBackup: (password: string | null) => Promise<void>;
   encryptionSetupOpen: boolean;
   encryptionSetupMode: "firstRun" | "settings";
   accountsEncrypted: boolean | null;
@@ -334,12 +335,6 @@ export interface StoreValue {
   openEncryptionSetupFromSettings: () => void;
   closeEncryptionSetup: () => void;
   applyEncryptionMethod: (method: "default" | "password", password?: string) => Promise<void>;
-  firstRunWalkthroughOpen: boolean;
-  firstRunWalkthroughMode: "firstRun" | "manual";
-  openFirstRunWalkthroughFromSettings: () => void;
-  closeFirstRunWalkthrough: () => void;
-  completeFirstRunWalkthrough: () => Promise<void>;
-  skipFirstRunWalkthrough: () => Promise<void>;
   initialized: boolean;
 
   settingsOpen: boolean;
@@ -390,6 +385,7 @@ export interface StoreValue {
     body: string;
     releaseChannel: UpdaterReleaseChannel;
     featureChannel: UpdaterFeatureChannel;
+    portable: boolean;
   } | null;
   updateDialogOpen: boolean;
   setUpdateDialogOpen: (open: boolean) => void;
@@ -400,7 +396,10 @@ export interface StoreValue {
   openUpdatePreviewDialog: () => void;
 
   openLoginBrowser: () => Promise<void>;
-  openAccountBrowser: (userId: number) => Promise<void>;
+  openAccountBrowser: (userId: number, skipNotice?: boolean) => Promise<void>;
+  browserNotice: { userId: number; browserName: string } | null;
+  setBrowserNotice: (notice: { userId: number; browserName: string } | null) => void;
+  resolveBrowserNotice: (useBundled: boolean) => Promise<void>;
   browserDownload: BrowserDownloadState | null;
   ensureBrowserDownload: (force?: boolean) => Promise<boolean>;
 }
@@ -463,8 +462,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [accountsEncrypted, setAccountsEncrypted] = useState<boolean | null>(null);
   const [applyingEncryption, setApplyingEncryption] = useState(false);
   const [encryptionSetupError, setEncryptionSetupError] = useState<string | null>(null);
-  const [firstRunWalkthroughOpen, setFirstRunWalkthroughOpen] = useState(false);
-  const [firstRunWalkthroughMode, setFirstRunWalkthroughMode] = useState<"firstRun" | "manual">("firstRun");
   const [initialized, setInitialized] = useState(false);
   const [dragState, _setDragState] = useState<DragState | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
@@ -477,7 +474,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [reorderMode, setReorderMode] = useState(false);
   const undoStackRef = useRef<{ order: { id: number; group: string }[]; groupOrder: string }[]>([]);
   const redoStackRef = useRef<{ order: { id: number; group: string }[]; groupOrder: string }[]>([]);
-  const [toasts, setToasts] = useState<string[]>([]);
   const [modal, setModal] = useState<{ title: string; content: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [serverListOpen, setServerListOpen] = useState(false);
@@ -509,8 +505,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     body: string;
     releaseChannel: UpdaterReleaseChannel;
     featureChannel: UpdaterFeatureChannel;
+    portable: boolean;
   } | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [browserNotice, setBrowserNotice] = useState<{ userId: number; browserName: string } | null>(null);
   const [joiningAccounts, setJoiningAccounts] = useState<Set<number>>(new Set());
   const [launchProgress, setLaunchProgress] = useState<LaunchProgressState | null>(null);
   const [actionStatus, setActionStatus] = useState<ActionStatusState | null>(null);
@@ -521,7 +519,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const reservedLaunchIdsRef = useRef<Set<number>>(new Set());
   const [launchActive, setLaunchActive] = useState(false);
   const actionStatusTimeoutRef = useRef<number | null>(null);
-  const walkthroughOpenTimeoutRef = useRef<number | null>(null);
   const lastAfkCyclesRef = useRef(0);
 
   const devMode = settings?.Developer?.DevMode === "true";
@@ -722,11 +719,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const addToast = useCallback((msg: string) => {
     // `msg` is usually an i18n key, but some call sites pass an already-localized string (interpolated).
     const localized = i18n.exists(msg) ? tr(msg) : msg;
-    setToasts((prev) => [...prev, localized]);
-    setTimeout(() => setToasts((prev) => prev.slice(1)), 2500);
     const lower = msg.toLowerCase();
+    const failed = lower.includes("error") || lower.includes("failed");
+    showToast(localized, failed);
     let tone: ActionStatusTone = "info";
-    if (lower.includes("error") || lower.includes("failed")) tone = "error";
+    if (failed) tone = "error";
     else if (lower.includes("saved") || lower.includes("updated") || lower.includes("launched")) tone = "success";
     else if (lower.includes("warning")) tone = "warn";
     setActionStatusMessage(msg, tone);
@@ -840,9 +837,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   async function refreshCookie(userId: number): Promise<boolean> {
-    const ok = await invoke<boolean>("refresh_cookie", { userId });
-    await loadAccounts();
-    return ok;
+    try {
+      return await invoke<boolean>("refresh_cookie", { userId });
+    } finally {
+      await loadAccounts();
+    }
   }
 
   async function moveToGroup(userIds: number[], group: string) {
@@ -1179,12 +1178,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function openAccountBrowser(userId: number) {
+  async function openAccountBrowser(userId: number, skipNotice = false) {
     try {
+      if (!skipNotice) {
+        const [resolved, seen] = await Promise.all([
+          invoke<{ engine: "installed" | "bundled"; browserName: string | null }>("browser_resolve_engine"),
+          invoke<string | null>("get_setting", { section: "Browser", key: "InstalledNoticeSeen" }),
+        ]);
+        if (resolved.engine === "installed" && seen !== "true") {
+          setBrowserNotice({ userId, browserName: resolved.browserName ?? "" });
+          return;
+        }
+      }
       await invoke("open_account_browser", { userId });
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  async function resolveBrowserNotice(useBundled: boolean) {
+    const notice = browserNotice;
+    setBrowserNotice(null);
+    if (!notice) return;
+    await invoke(
+      "update_setting",
+      useBundled
+        ? { section: "Browser", key: "Engine", value: "bundled" }
+        : { section: "Browser", key: "InstalledNoticeSeen", value: "true" }
+    ).catch(() => {});
+    await openAccountBrowser(notice.userId, true);
   }
 
   function reserveLaunch(userIds: number[]): boolean {
@@ -1769,7 +1791,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       const s = await invoke<Record<string, Record<string, string>>>("get_all_settings");
       setSettings(s);
-      void i18n.changeLanguage(normalizeLanguage(s?.General?.Language));
+      void setLanguage(s?.General?.Language);
       try {
         const capabilities = await invoke<PlatformCapabilities>("get_platform_capabilities");
         setPlatformCapabilities(capabilities);
@@ -1806,29 +1828,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setEncryptionSetupError(null);
   }, [encryptionSetupMode]);
 
-  const openFirstRunWalkthroughFromSettings = useCallback(() => {
-    if (walkthroughOpenTimeoutRef.current !== null) {
-      window.clearTimeout(walkthroughOpenTimeoutRef.current);
-      walkthroughOpenTimeoutRef.current = null;
-    }
-    setSettingsOpen(false);
-    setFirstRunWalkthroughMode("manual");
-    setFirstRunWalkthroughOpen(false);
-    walkthroughOpenTimeoutRef.current = window.setTimeout(() => {
-      setFirstRunWalkthroughOpen(true);
-      walkthroughOpenTimeoutRef.current = null;
-    }, 120);
-  }, []);
-
-  const closeFirstRunWalkthrough = useCallback(() => {
-    if (walkthroughOpenTimeoutRef.current !== null) {
-      window.clearTimeout(walkthroughOpenTimeoutRef.current);
-      walkthroughOpenTimeoutRef.current = null;
-    }
-    setFirstRunWalkthroughOpen(false);
-    setFirstRunWalkthroughMode("manual");
-  }, []);
-
   const setDefaultVersion = useCallback(
     async (versionId: string | null) => {
       const value = versionId ?? "";
@@ -1862,73 +1861,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     },
     [addToast]
   );
-
-  const setFirstRunWalkthroughStateLocal = useCallback((state: "completed" | "skipped") => {
-    setSettings((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        General: {
-          ...(prev.General || {}),
-          FirstRunWalkthroughState: state,
-        },
-      };
-    });
-  }, []);
-
-  const persistFirstRunWalkthroughState = useCallback(async (state: "completed" | "skipped") => {
-    await invoke("update_setting", {
-      section: "General",
-      key: "FirstRunWalkthroughState",
-      value: state,
-    }).catch(() => {});
-  }, []);
-
-  const completeFirstRunWalkthrough = useCallback(async () => {
-    const shouldPersist =
-      firstRunWalkthroughMode === "firstRun" ||
-      settings?.General?.FirstRunWalkthroughState === "pending";
-
-    if (shouldPersist) {
-      setFirstRunWalkthroughStateLocal("completed");
-    }
-    setFirstRunWalkthroughOpen(false);
-
-    if (shouldPersist) {
-      await persistFirstRunWalkthroughState("completed");
-      addToast(tr("First-Time Walkthrough complete"));
-    }
-    setFirstRunWalkthroughMode("manual");
-  }, [
-    addToast,
-    firstRunWalkthroughMode,
-    persistFirstRunWalkthroughState,
-    setFirstRunWalkthroughStateLocal,
-    settings?.General?.FirstRunWalkthroughState,
-  ]);
-
-  const skipFirstRunWalkthrough = useCallback(async () => {
-    const shouldPersist =
-      firstRunWalkthroughMode === "firstRun" ||
-      settings?.General?.FirstRunWalkthroughState === "pending";
-
-    if (shouldPersist) {
-      setFirstRunWalkthroughStateLocal("skipped");
-    }
-    setFirstRunWalkthroughOpen(false);
-
-    if (shouldPersist) {
-      await persistFirstRunWalkthroughState("skipped");
-      addToast(tr("First-Time Walkthrough skipped"));
-    }
-    setFirstRunWalkthroughMode("manual");
-  }, [
-    addToast,
-    firstRunWalkthroughMode,
-    persistFirstRunWalkthroughState,
-    setFirstRunWalkthroughStateLocal,
-    settings?.General?.FirstRunWalkthroughState,
-  ]);
 
   const applyEncryptionMethod = useCallback(async (method: "default" | "password", password?: string) => {
     setApplyingEncryption(true);
@@ -1972,13 +1904,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       await loadAccounts();
       setEncryptionSetupOpen(false);
       setEncryptionSetupMode("settings");
-      if (
-        encryptionSetupMode === "firstRun" &&
-        (settings?.General?.FirstRunWalkthroughState ?? "pending") === "pending"
-      ) {
-        setFirstRunWalkthroughMode("firstRun");
-        setFirstRunWalkthroughOpen(true);
-      }
       addToast(method === "password" ? tr("Password lock enabled") : tr("Default encryption enabled"));
     } catch (e) {
       setEncryptionSetupError(String(e));
@@ -1988,17 +1913,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [
     addToast,
-    encryptionSetupMode,
     loadAccounts,
     refreshEncryptionState,
-    settings?.General?.FirstRunWalkthroughState,
   ]);
 
-  async function unlock(password: string) {
+  async function unlock(password: string): Promise<boolean> {
     setUnlocking(true);
     setError(null);
     try {
       await invoke("unlock_accounts", { password });
+      setNeedsPassword(false);
+      await loadAccounts();
+      await refreshEncryptionState();
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  async function restoreVaultBackup(password: string | null) {
+    setUnlocking(true);
+    setError(null);
+    try {
+      await invoke("restore_vault_backup", { password });
       setNeedsPassword(false);
       await loadAccounts();
       await refreshEncryptionState();
@@ -2060,7 +2000,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           setPlatformCapabilities(capabilities);
         } catch {
         }
-        void i18n.changeLanguage(normalizeLanguage(s?.General?.Language));
+        await setLanguage(s?.General?.Language);
         if (s?.General?.HideUsernames === "true") setHideUsernamesState(true);
         if (s?.General?.ShuffleJobId === "true") setShuffleJobId(true);
         if (s?.General?.SavedPlaceId) _setPlaceId(s.General.SavedPlaceId);
@@ -2081,15 +2021,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setEncryptionSetupOpen(true);
       }
 
-      if (
-        !needs &&
-        loadedSettings?.General?.FirstRunWalkthroughState === "pending" &&
-        loadedSettings?.General?.EncryptionOnboardingState !== "pending"
-      ) {
-        setFirstRunWalkthroughMode("firstRun");
-        setFirstRunWalkthroughOpen(true);
-      }
-
       try {
         const t = await invoke<ThemeData>("get_theme");
         applyThemePreview(t);
@@ -2099,23 +2030,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [applyThemePreview, refreshEncryptionState]);
 
   useEffect(() => {
-    if (!initialized || needsPassword) return;
-    if (encryptionSetupOpen || firstRunWalkthroughOpen) return;
-    if (settings?.General?.FirstRunWalkthroughState !== "pending") return;
-    if (settings?.General?.EncryptionOnboardingState === "pending") return;
-    setFirstRunWalkthroughMode("firstRun");
-    setFirstRunWalkthroughOpen(true);
-  }, [
-    encryptionSetupOpen,
-    firstRunWalkthroughOpen,
-    initialized,
-    needsPassword,
-    settings?.General?.EncryptionOnboardingState,
-    settings?.General?.FirstRunWalkthroughState,
-  ]);
-
-  useEffect(() => {
-    void i18n.changeLanguage(normalizeLanguage(settings?.General?.Language));
+    void setLanguage(settings?.General?.Language);
   }, [settings?.General?.Language]);
 
   useEffect(() => {
@@ -2390,7 +2305,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
         if (!cancelled) {
-          setLaunchedByProgram(next);
+          setLaunchedByProgram((prev) =>
+            prev.size === next.size && [...next].every((id) => prev.has(id)) ? prev : next
+          );
         }
       } catch {
       }
@@ -2489,7 +2406,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
         if (!cancelled) {
-          setPresenceByUserId(next);
+          setPresenceByUserId((prev) =>
+            prev.size === next.size && [...next].every(([id, type]) => prev.get(id) === type) ? prev : next
+          );
         }
       } catch {
       }
@@ -2523,7 +2442,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const daysSinceRefresh =
           (now - new Date(account.LastAttemptedRefresh).getTime()) / 86400000;
         if (daysSinceRefresh < 7) continue;
-        await refreshCookie(account.UserID);
+        await refreshCookie(account.UserID).catch(() => {});
         await new Promise((r) => setTimeout(r, 5000));
       }
     }, 5 * 60 * 1000);
@@ -2584,10 +2503,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         window.clearTimeout(actionStatusTimeoutRef.current);
         actionStatusTimeoutRef.current = null;
       }
-      if (walkthroughOpenTimeoutRef.current !== null) {
-        window.clearTimeout(walkthroughOpenTimeoutRef.current);
-        walkthroughOpenTimeoutRef.current = null;
-      }
     };
   }, []);
 
@@ -2612,6 +2527,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         body: string;
         releaseChannel: UpdaterReleaseChannel;
         featureChannel: UpdaterFeatureChannel;
+        portable: boolean;
       } | null>("check_for_updates_with_channels", {
         releaseChannel,
         featureChannel,
@@ -2636,6 +2552,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         body: update.body ?? "",
         releaseChannel: resolvedReleaseChannel,
         featureChannel: resolvedFeatureChannel,
+        portable: update.portable,
       });
       setUpdateDialogOpen(true);
     } catch (e) {
@@ -2680,6 +2597,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       body: previewBody,
       releaseChannel: "beta",
       featureChannel: "standard",
+      portable: false,
     });
     setUpdateDialogOpen(true);
   }, []);
@@ -2778,7 +2696,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setDropIndicator,
     reorderMode,
     setReorderMode,
-    toasts,
     addToast,
     actionStatus,
     modal,
@@ -2790,6 +2707,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     unlocking,
     unlock,
     retryAutoUnlock,
+    restoreVaultBackup,
     encryptionSetupOpen,
     encryptionSetupMode,
     accountsEncrypted,
@@ -2798,12 +2716,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     openEncryptionSetupFromSettings,
     closeEncryptionSetup,
     applyEncryptionMethod,
-    firstRunWalkthroughOpen,
-    firstRunWalkthroughMode,
-    openFirstRunWalkthroughFromSettings,
-    closeFirstRunWalkthrough,
-    completeFirstRunWalkthrough,
-    skipFirstRunWalkthrough,
     initialized,
     settingsOpen,
     setSettingsOpen,
@@ -2849,6 +2761,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     openUpdatePreviewDialog,
     openLoginBrowser,
     openAccountBrowser,
+    browserNotice,
+    setBrowserNotice,
+    resolveBrowserNotice,
     browserDownload,
     ensureBrowserDownload,
   };

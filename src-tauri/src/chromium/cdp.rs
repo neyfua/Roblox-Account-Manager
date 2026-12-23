@@ -25,6 +25,8 @@ pub async fn spawn_chrome(
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--disable-features=Translate");
+    cmd.arg("--disable-background-mode");
+    cmd.arg("--edge-skip-compat-layer-relaunch");
     cmd.arg("--lang=en-US");
     if debug {
         cmd.arg("--remote-debugging-port=0");
@@ -32,16 +34,23 @@ pub async fn spawn_chrome(
     cmd.arg(start_url);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| format!("Could not start browser: {}", e))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start browser: {}", e))?;
 
     if !debug {
         return Ok((child, None));
     }
 
-    for _ in 0..160 {
+    let mut exited_ticks = 0;
+    for _ in 0..600 {
         if let Ok(contents) = std::fs::read_to_string(&active_port_file) {
             if let Some(port) = contents.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
                 return Ok((child, Some(port)));
+            }
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            exited_ticks += 1;
+            if exited_ticks > 100 {
+                break;
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -69,12 +78,7 @@ impl CdpClient {
             match client.get(format!("http://127.0.0.1:{}/json", port)).send().await {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(targets) => {
-                        ws_url = targets.as_array().and_then(|arr| {
-                            arr.iter()
-                                .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                                .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
-                                .map(|s| s.to_string())
-                        });
+                        ws_url = targets.as_array().and_then(|arr| pick_page_target(arr));
                         if ws_url.is_some() {
                             break;
                         }
@@ -196,7 +200,12 @@ impl CdpClient {
     }
 
     pub async fn get_roblosecurity(&mut self) -> Result<Option<String>, String> {
-        let result = self.send("Network.getAllCookies", json!({})).await?;
+        let result = self
+            .send(
+                "Network.getCookies",
+                json!({ "urls": ["https://www.roblox.com/", "https://roblox.com/"] }),
+            )
+            .await?;
         Ok(result
             .get("cookies")
             .and_then(Value::as_array)
@@ -215,38 +224,99 @@ impl CdpClient {
             }))
     }
 
-    pub async fn wait_for_selector(&mut self, selector: &str, attempts: u32) -> bool {
-        let expression = format!(
-            "document.querySelector({}) ? true : false",
-            serde_json::to_string(selector).unwrap_or_default()
-        );
-        for _ in 0..attempts {
-            if let Ok(Value::Bool(true)) = self.eval(&expression).await {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-        false
-    }
-
-    pub async fn fill_login(&mut self, username: &str, password: &str) -> Result<(), String> {
+    pub async fn fill_login(&mut self, username: &str, password: &str) -> String {
         let user = serde_json::to_string(username).unwrap_or_default();
         let pass = serde_json::to_string(password).unwrap_or_default();
         let script = format!(
             "(function(){{\
+if(!/(^|\\.)roblox\\.com$/.test(location.hostname))return 'wrong-page';\
+var w=window,changed=false;\
+if(w.__ramSubmitted)return 'submitted';\
 var u=document.querySelector('#login-username');\
 var p=document.querySelector('#login-password');\
-var b=document.querySelector('#login-button');\
-if(!u||!p)return 'no-fields';\
-var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;\
-s.call(u,{user});u.dispatchEvent(new Event('input',{{bubbles:true}}));\
-s.call(p,{pass});p.dispatchEvent(new Event('input',{{bubbles:true}}));\
-if(b){{b.disabled=false;b.click();return 'clicked';}}\
-return 'filled';}})()",
+if(!u)return 'no-fields';\
+function next(f){{\
+return document.querySelector('#login-button')||Array.prototype.find.call(document.querySelectorAll('button'),function(e){{\
+return (f.compareDocumentPosition(e)&4)&&e.offsetParent!==null&&e.textContent.trim()!=='';}});}}\
+function put(e,v,k){{\
+if(e.value===v)return true;\
+if(w[k])return false;\
+w[k]=1;e.focus();\
+Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,v);\
+e.dispatchEvent(new Event('input',{{bubbles:true}}));\
+e.dispatchEvent(new Event('change',{{bubbles:true}}));\
+changed=true;return true;}}\
+if(!put(u,{user},'__ramUser'))return 'retype-user';\
+if(!p||p.offsetParent===null){{\
+var b=next(u);\
+if(!changed&&b&&!b.disabled&&!w.__ramNext){{w.__ramNext=1;b.click();return 'continued';}}\
+return 'waiting-password';}}\
+if(!put(p,{pass},'__ramPass'))return 'retype-pass';\
+if(changed)return 'filled';\
+b=next(p);\
+if(!b||b.disabled)return 'waiting-button';\
+w.__ramSubmitted=1;b.click();return 'clicked';}})()",
             user = user,
             pass = pass
         );
-        self.eval(&script).await?;
+        match self.eval(&script).await {
+            Ok(Value::String(status)) => status,
+            _ => String::new(),
+        }
+    }
+
+    pub async fn insert_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
+        let focus = format!(
+            "(function(){{var e=document.querySelector({});if(!e)return false;e.focus();e.select();return true;}})()",
+            serde_json::to_string(selector).unwrap_or_default()
+        );
+        if self.eval(&focus).await? != Value::Bool(true) {
+            return Err("Field not found".to_string());
+        }
+        self.send("Input.insertText", json!({ "text": text })).await?;
         Ok(())
+    }
+}
+
+fn pick_page_target(targets: &[Value]) -> Option<String> {
+    let pages: Vec<&Value> = targets
+        .iter()
+        .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+        .filter(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str).is_some())
+        .collect();
+    pages
+        .iter()
+        .find(|t| {
+            t.get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("https://www.roblox.com/login"))
+        })
+        .or(pages.first())
+        .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_login_page_over_other_tabs() {
+        let targets = vec![
+            json!({ "type": "service_worker", "url": "https://www.roblox.com/login", "webSocketDebuggerUrl": "ws://sw" }),
+            json!({ "type": "page", "url": "chrome://welcome/", "webSocketDebuggerUrl": "ws://welcome" }),
+            json!({ "type": "page", "url": "https://www.roblox.com/login?returnUrl=x", "webSocketDebuggerUrl": "ws://login" }),
+        ];
+        assert_eq!(pick_page_target(&targets).as_deref(), Some("ws://login"));
+    }
+
+    #[test]
+    fn falls_back_to_first_debuggable_page() {
+        let targets = vec![
+            json!({ "type": "page", "url": "about:blank" }),
+            json!({ "type": "page", "url": "about:blank", "webSocketDebuggerUrl": "ws://blank" }),
+        ];
+        assert_eq!(pick_page_target(&targets).as_deref(), Some("ws://blank"));
+        assert_eq!(pick_page_target(&[]), None);
     }
 }

@@ -24,6 +24,11 @@ type DragSelectRect = { left: number; top: number; width: number; height: number
 type Container = { key: string; userIds: number[] };
 
 export function AccountList() {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick((n) => n + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const t = useTr();
   const store = useStore();
   const listRef = useRef<HTMLDivElement>(null);
@@ -381,7 +386,6 @@ export function AccountList() {
     return (
       <>
         <div
-          data-tour="accounts-list"
           className="theme-surface flex-1 flex flex-col items-center justify-center min-h-0 text-center px-8"
           onDragOver={handleDragOver}
           onDrop={handleExternalDrop}
@@ -395,7 +399,6 @@ export function AccountList() {
             <button
               type="button"
               onClick={() => setAddDialogOpen(true)}
-              data-tour="empty-add"
               className="theme-accent hover:underline underline-offset-2"
             >
               {t("Add")}
@@ -421,7 +424,6 @@ export function AccountList() {
   return (
     <div
       ref={listRef}
-      data-tour="accounts-list"
       tabIndex={0}
       className="relative flex-1 overflow-y-auto min-h-0 py-1 outline-none"
       onClickCapture={handleClickCapture}
@@ -433,13 +435,12 @@ export function AccountList() {
     >
       {dragSelectRect && (
         <div
-          className="pointer-events-none absolute z-30 rounded-md border theme-accent-border theme-accent-bg"
+          className="pointer-events-none absolute z-30 rounded-md border theme-accent-border"
           style={{
             left: dragSelectRect.left,
             top: dragSelectRect.top,
             width: dragSelectRect.width,
             height: dragSelectRect.height,
-            boxShadow: "0 0 0 1px var(--accent-strong), 0 0 20px var(--accent-soft)",
           }}
         />
       )}
