@@ -211,7 +211,7 @@ async fn launch_roblox(
                     for _ in 0..45 {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         if let Some(hwnd) = windows::find_main_window(target_pid) {
-                            windows::set_window_position(hwnd, x, y, w, h);
+                            windows::restore_window_position(hwnd, x, y, w, h);
                             break;
                         }
                     }
@@ -414,7 +414,7 @@ async fn launch_multiple(
     launch_data: String,
     shuffle_job: bool,
     follow_user_id: Option<i64>,
-) -> Result<u32, String> {
+) -> Result<LaunchReport, String> {
     use platform::windows;
 
     let follow_target = follow_user_id.filter(|id| *id > 0);
@@ -422,7 +422,7 @@ async fn launch_multiple(
     let tracker = windows::tracker();
     tracker.reset_launch_cancelled();
     if user_ids.is_empty() {
-        return Ok(0);
+        return Ok(LaunchReport::default());
     }
     let shuffle_job = shuffle_job && follow_target.is_none();
     let delay = settings.get_int("General", "AccountJoinDelay").unwrap_or(8) as u64;
@@ -435,6 +435,7 @@ async fn launch_multiple(
     let auto_close_multi_conflicts = settings.get_bool("General", "AutoCloseRobloxForMultiRbx");
     let start_minimized = settings.get_bool("General", "StartRobloxMinimized");
     let mut last_launched_pid: Option<u32> = None;
+    let mut report = LaunchReport::default();
 
     let fresh_standard_path =
         isolate_and_reinstall_roblox(&app, &settings, isolation_reinstalls_roblox(&settings)).await?;
@@ -444,6 +445,7 @@ async fn launch_multiple(
 
     for (i, &uid) in user_ids.iter().enumerate() {
         if tracker.is_launch_cancelled() {
+            report.cancelled = true;
             break;
         }
 
@@ -474,17 +476,8 @@ async fn launch_multiple(
         ) {
             Ok(value) => value,
             Err(err) => {
-                let _ = app.emit(
-                    "launch-progress",
-                    serde_json::json!({
-                        "userId": uid,
-                        "index": i,
-                        "total": user_ids.len(),
-                        "error": "version-resolve-failed",
-                        "message": err,
-                    }),
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                report.fail(uid, err);
+                pause_launch(LAUNCH_RETRY_PAUSE).await;
                 continue;
             }
         };
@@ -510,14 +503,9 @@ async fn launch_multiple(
         let _ = tracker.cleanup_dead_processes();
         let running_keys = tracker.running_version_keys();
         if running_keys.iter().any(|k| k != &acct_version_id) {
-            let _ = app.emit(
-                "launch-progress",
-                serde_json::json!({
-                    "userId": uid,
-                    "index": i,
-                    "total": user_ids.len(),
-                    "error": "version-conflict",
-                }),
+            report.fail(
+                uid,
+                "A Roblox client is already running on a different version",
             );
             continue;
         }
@@ -552,7 +540,10 @@ async fn launch_multiple(
         }
 
         if multi_rbx {
-            ensure_multi_roblox_enabled(auto_close_multi_conflicts).await?;
+            if let Err(err) = ensure_multi_roblox_enabled(auto_close_multi_conflicts).await {
+                report.fail_all(&user_ids[i..], &err);
+                break;
+            }
         } else {
             let _ = windows::disable_multi_roblox();
         }
@@ -562,7 +553,8 @@ async fn launch_multiple(
         if auto_close_last_process && tracker.get_pid(uid).is_some() {
             let closed = tracker.kill_for_user_graceful_async(uid, 4500).await;
             if !closed {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                report.fail(uid, "Previous Roblox instance did not close before relaunch");
+                pause_launch(LAUNCH_RETRY_PAUSE).await;
                 continue;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -574,8 +566,9 @@ async fn launch_multiple(
         .await
         {
             Ok(t) => t,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Err(err) => {
+                report.fail(uid, err);
+                pause_launch(LAUNCH_RETRY_PAUSE).await;
                 continue;
             }
         };
@@ -586,14 +579,25 @@ async fn launch_multiple(
         .await
         {
             Ok(value) => value,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Err(err) => {
+                report.fail(uid, err);
+                pause_launch(LAUNCH_RETRY_PAUSE).await;
                 continue;
             }
         };
 
-        let browser_tracker_id = record_account_launch(&state, uid)?;
+        let browser_tracker_id = match record_account_launch(&state, uid) {
+            Ok(id) => id,
+            Err(err) => {
+                report.fail(uid, err);
+                continue;
+            }
+        };
         let slot = LaunchSlot::acquire().await;
+        if tracker.is_launch_cancelled() {
+            report.cancelled = true;
+            break;
+        }
 
         let acct_pid_wait_secs = if acct_slow_bootstrap { 180 } else { 12 };
         let acct_pending_id = tracker.add_pending_launch(
@@ -631,10 +635,11 @@ async fn launch_multiple(
             windows::launch_url(&url)
         };
 
-        if launch_result.is_err() {
+        if let Err(err) = launch_result {
             drop(slot);
             tracker.clear_pending_launch(acct_pending_id);
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            report.fail(uid, err);
+            pause_launch(LAUNCH_RETRY_PAUSE).await;
             continue;
         }
 
@@ -643,6 +648,9 @@ async fn launch_multiple(
             .await;
         if let Some(pid) = acct_detected_pid {
             tracker.track_with_version(uid, pid, browser_tracker_id, acct_version_id.clone());
+            report.launched += 1;
+        } else {
+            report.fail(uid, "Roblox did not start in time");
         }
         let pids_before = slot.release();
         if acct_detected_pid.is_some() || !acct_slow_bootstrap {
@@ -672,16 +680,9 @@ async fn launch_multiple(
 
         if i < user_ids.len() - 1 {
             if async_join {
-                tracker.reset_next_account();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                while !tracker.is_next_account() && !tracker.is_launch_cancelled() {
-                    if std::time::Instant::now() > deadline {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
+                wait_for_client_window(acct_detected_pid).await;
             } else {
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                pause_launch(std::time::Duration::from_secs(delay)).await;
             }
         }
     }
@@ -705,9 +706,13 @@ async fn launch_multiple(
         }
     }
 
-    let _ = app.emit("launch-complete", serde_json::json!({}));
-    Ok(0)
+    let _ = app.emit("launch-complete", &report);
+    Ok(report)
 }
+
+#[cfg(target_os = "linux")]
+static SOBER_LAUNCH_CANCELLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
@@ -721,7 +726,7 @@ async fn launch_multiple(
     launch_data: String,
     shuffle_job: bool,
     follow_user_id: Option<i64>,
-) -> Result<u32, String> {
+) -> Result<LaunchReport, String> {
     #[cfg(target_os = "macos")]
     {
         use platform::macos;
@@ -731,7 +736,7 @@ async fn launch_multiple(
         let tracker = macos::tracker();
         tracker.reset_launch_cancelled();
         if user_ids.is_empty() {
-            return Ok(0);
+            return Ok(LaunchReport::default());
         }
         let shuffle_job = shuffle_job && follow_target.is_none();
         let delay = settings.get_int("General", "AccountJoinDelay").unwrap_or(8) as u64;
@@ -743,9 +748,11 @@ async fn launch_multiple(
         let auto_close_last_process = settings.get_bool("General", "AutoCloseLastProcess");
 
         let accounts = state.get_all()?;
+        let mut report = LaunchReport::default();
 
         for (i, &uid) in user_ids.iter().enumerate() {
             if tracker.is_launch_cancelled() {
+                report.cancelled = true;
                 break;
             }
 
@@ -797,12 +804,15 @@ async fn launch_multiple(
             }
 
             if multi_rbx {
-                let enabled = macos::enable_multi_roblox()?;
-                if !enabled {
-                    return Err(
+                let enabled = macos::enable_multi_roblox().and_then(|enabled| {
+                    enabled.then_some(()).ok_or_else(|| {
                         "Failed to enable Multi Roblox. Close all Roblox processes and try again."
-                            .into(),
-                    );
+                            .to_string()
+                    })
+                });
+                if let Err(err) = enabled {
+                    report.fail_all(&user_ids[i..], &err);
+                    break;
                 }
             } else {
                 let _ = macos::disable_multi_roblox();
@@ -821,8 +831,9 @@ async fn launch_multiple(
             .await
             {
                 Ok(t) => t,
-                Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                Err(err) => {
+                    report.fail(uid, err);
+                    pause_launch(LAUNCH_RETRY_PAUSE).await;
                     continue;
                 }
             };
@@ -834,14 +845,25 @@ async fn launch_multiple(
                 .await
                 {
                 Ok(value) => value,
-                Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                Err(err) => {
+                    report.fail(uid, err);
+                    pause_launch(LAUNCH_RETRY_PAUSE).await;
                     continue;
                 }
             };
 
-            let browser_tracker_id = record_account_launch(&state, uid)?;
+            let browser_tracker_id = match record_account_launch(&state, uid) {
+                Ok(id) => id,
+                Err(err) => {
+                    report.fail(uid, err);
+                    continue;
+                }
+            };
             let slot = LaunchSlot::acquire().await;
+            if tracker.is_launch_cancelled() {
+                report.cancelled = true;
+                break;
+            }
 
             let launch_result = if use_old_join {
                 macos::launch_old_join(
@@ -871,9 +893,10 @@ async fn launch_multiple(
                 macos::launch_url(&url)
             };
 
-            if launch_result.is_err() {
+            if let Err(err) = launch_result {
                 drop(slot);
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                report.fail(uid, err);
+                pause_launch(LAUNCH_RETRY_PAUSE).await;
                 continue;
             }
 
@@ -882,57 +905,62 @@ async fn launch_multiple(
                 .await
             {
                 tracker.track(uid, pid, browser_tracker_id);
+                report.launched += 1;
+            } else {
+                report.fail(uid, "Roblox did not start in time");
             }
             drop(slot);
 
             if i < user_ids.len() - 1 {
-                if async_join {
-                    tracker.reset_next_account();
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                    while !tracker.is_next_account() && !tracker.is_launch_cancelled() {
-                        if std::time::Instant::now() > deadline {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
+                pause_launch(if async_join {
+                    CLIENT_SETTLE_TIME
                 } else {
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                }
+                    std::time::Duration::from_secs(delay)
+                })
+                .await;
             }
         }
 
-        let _ = app.emit("launch-complete", serde_json::json!({}));
-        return Ok(0);
+        let _ = app.emit("launch-complete", &report);
+        return Ok(report);
     }
 
     #[cfg(target_os = "linux")]
     {
         use platform::linux;
+        use std::sync::atomic::Ordering;
 
         let follow_target = follow_user_id.filter(|id| *id > 0);
         if user_ids.is_empty() {
-            return Ok(0);
+            return Ok(LaunchReport::default());
         }
 
-        let multi_rbx = settings.get_bool("General", "EnableMultiRbx")
-            || settings.get_bool("Linux", "EnableExperimentalMultiRbx");
-        if !multi_rbx && user_ids.len() > 1 {
+        let multi_rbx = settings.get_bool("Linux", "EnableExperimentalMultiRbx");
+        if !multi_rbx
+            && (user_ids.len() > 1 || linux::tracker_all().iter().any(|p| p.user_id != user_ids[0]))
+        {
             return Err(
-                "Experimental multi-launch is disabled. Enable it in Settings -> Linux.".into(),
+                "Enable Experimental Sober Multi-Instance in Settings -> General to use separate profiles.".into(),
             );
         }
         if multi_rbx {
             linux::enable_multi_roblox()?;
         }
 
-        let delay = settings
+        SOBER_LAUNCH_CANCELLED.store(false, Ordering::Relaxed);
+        let mut report = LaunchReport::default();
+        let delay_ms = settings
             .get_int("General", "AccountJoinDelay")
             .unwrap_or(8)
-            .clamp(0, 3600) as u64;
+            .clamp(0, 3600) * 1000;
         let shuffle_job = shuffle_job && follow_target.is_none();
         let total = user_ids.len();
 
         for (index, uid) in user_ids.iter().enumerate() {
+            if SOBER_LAUNCH_CANCELLED.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
             let _ = app.emit(
                 "launch-progress",
                 serde_json::json!({ "userId": uid, "index": index, "total": total }),
@@ -955,29 +983,29 @@ async fn launch_multiple(
                     }
                 }
             }
-            let accounts = state.get_all()?;
-            let account = accounts
-                .iter()
-                .find(|a| a.user_id == *uid)
-                .ok_or_else(|| format!("Account {uid} not found"))?;
-            linux::launch(
-                *uid,
-                &account.security_token,
-                place_id,
-                &actual_job,
-                &launch_data,
-            )?;
+            if SOBER_LAUNCH_CANCELLED.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            let result = get_account(&state, *uid).and_then(|account| {
+                linux::launch(*uid, &account.security_token, place_id, &actual_job, &launch_data)
+            });
+            if let Err(error) = result {
+                report.fail(*uid, error);
+                continue;
+            }
+            report.launched += 1;
             let _ = app.emit(
                 "launch-account-complete",
                 serde_json::json!({ "userId": uid }),
             );
-            if index + 1 < total && delay > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            if index + 1 < total {
+                sleep_interruptible(&SOBER_LAUNCH_CANCELLED, delay_ms).await;
             }
         }
 
-        let _ = app.emit("launch-complete", serde_json::json!({}));
-        return Ok(0);
+        let _ = app.emit("launch-complete", &report);
+        return Ok(report);
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_os = "linux")))]
@@ -1007,20 +1035,24 @@ fn cancel_launch() -> Result<(), String> {
     {
         platform::macos::tracker().cancel_launch();
     }
+    #[cfg(target_os = "linux")]
+    SOBER_LAUNCH_CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
-#[tauri::command]
-fn next_account() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        platform::windows::tracker().signal_next_account();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        platform::macos::tracker().signal_next_account();
-    }
-    Ok(())
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn stopping_a_sober_batch_interrupts_the_join_delay() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let delay = sleep_interruptible(&SOBER_LAUNCH_CANCELLED, 60_000);
+    tokio::pin!(delay);
+    assert!(tokio::time::timeout(Duration::ZERO, &mut delay).await.is_err());
+    cancel_launch().unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), delay).await;
+    SOBER_LAUNCH_CANCELLED.store(false, Ordering::Relaxed);
+    assert!(stopped.is_ok());
 }
 
 #[tauri::command]
@@ -1080,8 +1112,9 @@ fn focus_roblox_window(user_id: i64) -> Result<bool, String> {
 fn cmd_kill_all_roblox() -> Result<u32, String> {
     #[cfg(target_os = "windows")]
     {
-        let killed = platform::windows::kill_all_roblox();
         let tracker = platform::windows::tracker();
+        tracker.mark_all_closing();
+        let killed = platform::windows::kill_all_roblox();
         let all = tracker.get_all();
         for p in all {
             tracker.untrack(p.user_id);

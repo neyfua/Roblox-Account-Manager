@@ -1,7 +1,3 @@
-pub fn get_account_data_path() -> PathBuf {
-    crate::data::settings::get_settings_path().with_file_name("AccountData.json")
-}
-
 #[tauri::command]
 pub fn get_accounts(state: tauri::State<'_, AccountStore>) -> Result<Vec<Account>, String> {
     state.get_all()
@@ -89,8 +85,12 @@ pub fn restore_vault_backup(
 pub fn set_encryption_password(
     state: tauri::State<'_, AccountStore>,
     password: Option<String>,
-) -> Result<(), String> {
-    state.set_password(password.as_deref())
+) -> Result<Vec<PathBuf>, String> {
+    state.set_password(password.as_deref())?;
+    if password.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::data::location::remove_old_vaults())
 }
 
 #[tauri::command]

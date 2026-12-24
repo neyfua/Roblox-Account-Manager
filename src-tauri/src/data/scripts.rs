@@ -284,10 +284,6 @@ impl ScriptStore {
     }
 }
 
-pub fn get_scripts_path() -> PathBuf {
-    crate::data::settings::get_settings_path().with_file_name("RAMScripts.json")
-}
-
 #[tauri::command]
 pub fn get_scripts(state: tauri::State<'_, ScriptStore>) -> Result<Vec<ManagedScript>, String> {
     state.get_all()
